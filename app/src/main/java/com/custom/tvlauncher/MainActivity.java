@@ -33,12 +33,14 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.StatFs;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
@@ -125,6 +127,11 @@ public class MainActivity extends Activity {
     private boolean editMode = false;
     private String lastInstalledSig = "";
 
+    private boolean isLauncherVisible = false;
+    private long screenOffElapsed = 0L;
+    private long wakeLaunchExpiry = 0L;
+    private Runnable pendingStartupRunnable = null;
+
     private final Map<String, AppEntry> installedMap = new HashMap<>();
     private final List<AppEntry> allAppsList = new ArrayList<>();
     private final List<String> dockPackages = new ArrayList<>();
@@ -134,15 +141,29 @@ public class MainActivity extends Activity {
         @Override
         public void run() {
             updateStatusAndWifi();
-            handler.postDelayed(this, 30000); // Lightweight 30-second refresh
+            handler.postDelayed(this, 30000);
         }
     };
 
-    private final BroadcastReceiver screenOnReceiver = new BroadcastReceiver() {
+    private final BroadcastReceiver screenStateReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) {
-                scheduleStartupTarget(1200);
+            String action = intent.getAction();
+            if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                cancelPendingStartup();
+                screenOffElapsed = SystemClock.elapsedRealtime();
+            } else if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                long now = SystemClock.elapsedRealtime();
+                if (screenOffElapsed > 0L && (now - screenOffElapsed) >= 5000L) {
+                    screenOffElapsed = 0L;
+                    wakeLaunchExpiry = now + 4000L;
+                    if (isLauncherVisible) {
+                        wakeLaunchExpiry = 0L;
+                        scheduleStartupTarget(1200);
+                    }
+                } else {
+                    screenOffElapsed = 0L;
+                }
             }
         }
     };
@@ -355,25 +376,50 @@ public class MainActivity extends Activity {
         renderAllSections(true);
         updateStatusAndWifi();
 
-        // Listen for TV waking up from standby to trigger default startup input
-        IntentFilter wakeFilter = new IntentFilter(Intent.ACTION_SCREEN_ON);
+        // Listen for genuine standby off/on cycles
+        IntentFilter wakeFilter = new IntentFilter();
+        wakeFilter.addAction(Intent.ACTION_SCREEN_OFF);
+        wakeFilter.addAction(Intent.ACTION_SCREEN_ON);
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(screenOnReceiver, wakeFilter, Context.RECEIVER_NOT_EXPORTED);
+            registerReceiver(screenStateReceiver, wakeFilter, Context.RECEIVER_NOT_EXPORTED);
         } else {
-            registerReceiver(screenOnReceiver, wakeFilter);
+            registerReceiver(screenStateReceiver, wakeFilter);
         }
         maybeRunStartupTargetOnBoot();
     }
 
     @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        cancelPendingStartup();
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            int code = event.getKeyCode();
+            if (code != KeyEvent.KEYCODE_POWER
+                    && code != KeyEvent.KEYCODE_WAKEUP
+                    && code != KeyEvent.KEYCODE_VOLUME_UP
+                    && code != KeyEvent.KEYCODE_VOLUME_DOWN
+                    && code != KeyEvent.KEYCODE_VOLUME_MUTE) {
+                cancelPendingStartup();
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override
     protected void onDestroy() {
         super.onDestroy();
+        cancelPendingStartup();
         try {
-            unregisterReceiver(screenOnReceiver);
+            unregisterReceiver(screenStateReceiver);
         } catch (Exception ignored) {}
     }
 
-    // --- Default Power-On Startup Input (Cold Boot & Standby Wake) ---
+    // --- Default Power-On Startup Input (Runs Once Only on Power-On) ---
     private void maybeRunStartupTargetOnBoot() {
         String target = prefs.getString(KEY_STARTUP_TARGET, "");
         if (TextUtils.isEmpty(target)) return;
@@ -381,12 +427,17 @@ public class MainActivity extends Activity {
         boolean isFreshBoot = false;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             int currentBoot = Settings.Global.getInt(getContentResolver(), Settings.Global.BOOT_COUNT, -1);
-            int lastBoot = prefs.getInt(KEY_LAST_BOOT, -2);
-            if (currentBoot >= 0 && currentBoot != lastBoot) {
-                prefs.edit().putInt(KEY_LAST_BOOT, currentBoot).apply();
+            if (currentBoot >= 0) {
+                int lastBoot = prefs.getInt(KEY_LAST_BOOT, -2);
+                if (currentBoot != lastBoot) {
+                    prefs.edit().putInt(KEY_LAST_BOOT, currentBoot).apply();
+                    isFreshBoot = true;
+                }
+            } else if (!bootHandledFallback && SystemClock.elapsedRealtime() < 120000L) {
+                bootHandledFallback = true;
                 isFreshBoot = true;
             }
-        } else if (!bootHandledFallback) {
+        } else if (!bootHandledFallback && SystemClock.elapsedRealtime() < 120000L) {
             bootHandledFallback = true;
             isFreshBoot = true;
         }
@@ -396,28 +447,46 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void cancelPendingStartup() {
+        if (pendingStartupRunnable != null) {
+            handler.removeCallbacks(pendingStartupRunnable);
+            pendingStartupRunnable = null;
+        }
+        wakeLaunchExpiry = 0L;
+    }
+
     private void scheduleStartupTarget(long delayMs) {
+        cancelPendingStartup();
         String target = prefs.getString(KEY_STARTUP_TARGET, "");
         if (TextUtils.isEmpty(target)) return;
         String label = prefs.getString(KEY_STARTUP_LABEL, "Startup Input");
 
-        handler.postDelayed(() -> {
+        pendingStartupRunnable = () -> {
+            pendingStartupRunnable = null;
+            if (!isLauncherVisible) return;
             Toast.makeText(this, "Opening " + label + "...", Toast.LENGTH_SHORT).show();
             launchTargetValue(target, true);
-        }, delayMs);
+        };
+        handler.postDelayed(pendingStartupRunnable, delayMs);
     }
 
     private void launchTargetValue(String target, boolean isAutoStartup) {
+        cancelPendingStartup();
         try {
+            Intent i = null;
             if ("LIVE_TV".equals(target)) {
-                Intent i = new Intent(Intent.ACTION_VIEW, TvContract.Channels.CONTENT_URI);
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(i);
+                i = new Intent(Intent.ACTION_VIEW, TvContract.Channels.CONTENT_URI);
             } else if (target.startsWith("INPUT:")) {
                 String inputId = target.substring("INPUT:".length());
                 Uri uri = TvContract.buildChannelUriForPassthroughInput(inputId);
-                Intent i = new Intent(Intent.ACTION_VIEW, uri);
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                i = new Intent(Intent.ACTION_VIEW, uri);
+            }
+            if (i != null) {
+                // NO_HISTORY + EXCLUDE_FROM_RECENTS removes AV from the back stack once you press Home
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_NO_HISTORY
+                        | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+                        | Intent.FLAG_ACTIVITY_CLEAR_TOP);
                 startActivity(i);
             }
         } catch (Exception e) {
@@ -456,6 +525,7 @@ public class MainActivity extends Activity {
 
     // --- HDMI / Source Switcher & Startup Target Setup ---
     private void showSourcePicker() {
+        cancelPendingStartup();
         List<TvInputInfo> inputs = getPassthroughInputs();
         List<String> labels = new ArrayList<>();
 
@@ -674,23 +744,35 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        isLauncherVisible = true;
         if (refreshInstalledApps()) {
             pruneMissingDockApps();
             renderAllSections(false);
         }
         updateStatusAndWifi();
         handler.post(statusTicker);
+
+        if (wakeLaunchExpiry > 0L) {
+            long expiry = wakeLaunchExpiry;
+            wakeLaunchExpiry = 0L;
+            if (SystemClock.elapsedRealtime() <= expiry) {
+                scheduleStartupTarget(1200);
+            }
+        }
     }
 
     @Override
     protected void onPause() {
         super.onPause();
+        isLauncherVisible = false;
+        cancelPendingStartup();
         handler.removeCallbacks(statusTicker);
     }
 
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
+        cancelPendingStartup();
         if (pickerOverlay.getVisibility() == View.VISIBLE || searchOverlay.getVisibility() == View.VISIBLE) {
             closeOverlays();
             return;
@@ -721,6 +803,7 @@ public class MainActivity extends Activity {
     }
 
     private void openWifiSettings() {
+        cancelPendingStartup();
         try {
             startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS));
             return;
@@ -734,6 +817,7 @@ public class MainActivity extends Activity {
 
     // --- Theme, Glass Style, Stats Toggle & Local/USB Wallpaper Switcher ---
     private void showThemeAndWallpaperDialog() {
+        cancelPendingStartup();
         String[] styleNames = {"Clear (Vivid Wallpaper)", "Medium Frost (Apple TV)", "Dark Glass (High Contrast)"};
         String currentStyle = styleNames[Math.max(0, Math.min(2, glassStyle))];
 
@@ -994,6 +1078,7 @@ public class MainActivity extends Activity {
 
     // --- Search Overlay ---
     private void openSearchOverlay() {
+        cancelPendingStartup();
         if (editMode) toggleEditMode();
         refreshInstalledApps();
         searchInput.setText("");
@@ -1020,6 +1105,7 @@ public class MainActivity extends Activity {
     }
 
     private void triggerSystemSearch() {
+        cancelPendingStartup();
         try {
             startActivity(new Intent(Intent.ACTION_ASSIST));
             return;
@@ -1033,6 +1119,7 @@ public class MainActivity extends Activity {
 
     // --- Edit Mode & Overlays ---
     private void toggleEditMode() {
+        cancelPendingStartup();
         editMode = !editMode;
         editBanner.setVisibility(editMode ? View.VISIBLE : View.GONE);
         editBtn.setText(editMode ? "✓" : "✎");
@@ -1045,6 +1132,7 @@ public class MainActivity extends Activity {
     }
 
     private void openPickerOverlay() {
+        cancelPendingStartup();
         refreshInstalledApps();
         renderPickerGrid();
         mainLayout.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
@@ -1449,6 +1537,7 @@ public class MainActivity extends Activity {
     }
 
     private void boostMemory() {
+        cancelPendingStartup();
         long before = getFreeRamMb();
         ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
         PackageManager pm = getPackageManager();
@@ -1477,6 +1566,7 @@ public class MainActivity extends Activity {
     }
 
     private void launchApp(AppEntry app) {
+        cancelPendingStartup();
         try {
             startActivity(app.launchIntent);
         } catch (Exception e) {
@@ -1485,6 +1575,7 @@ public class MainActivity extends Activity {
     }
 
     private void openSafeIntent(Intent intent) {
+        cancelPendingStartup();
         try {
             startActivity(intent);
         } catch (Exception ignored) {}
