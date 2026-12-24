@@ -1,9 +1,13 @@
 package com.custom.tvlauncher;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.ActivityManager;
 import android.app.AlertDialog;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
@@ -16,17 +20,29 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.media.tv.TvContract;
+import android.media.tv.TvInputInfo;
+import android.media.tv.TvInputManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.StatFs;
 import android.provider.Settings;
+import android.text.Editable;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.GridLayout;
 import android.widget.ImageView;
@@ -35,6 +51,11 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -48,8 +69,19 @@ import java.util.Map;
 public class MainActivity extends Activity {
 
     private static final int GRID_COLUMNS = 5;
+    private static final int REQ_PICK_WALLPAPER = 101;
+    private static final int REQ_STORAGE_PERM = 102;
+
     private static final String PREFS_NAME = "tvos_launcher_prefs";
     private static final String KEY_DOCK = "dock_packages";
+    private static final String KEY_GLASS_STYLE = "glass_style"; // 0=Clear, 1=Medium, 2=Dark
+    private static final String KEY_SHOW_STATS = "show_stats";
+    private static final String KEY_STARTUP_TARGET = "startup_target"; // "", "LIVE_TV", or "INPUT:<id>"
+    private static final String KEY_STARTUP_LABEL = "startup_label";
+    private static final String KEY_LAST_BOOT = "last_boot_count";
+    private static final String CUSTOM_WALLPAPER_FILE = "custom_wallpaper.img";
+
+    private static boolean bootHandledFallback = false;
 
     private static final List<String> DEFAULT_DOCK_APPS = Arrays.asList(
             "com.google.android.youtube.tv",
@@ -62,6 +94,8 @@ public class MainActivity extends Activity {
     );
 
     private SharedPreferences prefs;
+    private ImageView bgImageView;
+    private View scrimView;
     private LinearLayout mainLayout;
     private LinearLayout editBanner;
     private ScrollView mainScroll;
@@ -71,14 +105,23 @@ public class MainActivity extends Activity {
     private GridLayout allAppsGrid;
 
     private TextView statusPillView;
+    private TextView wifiBtn;
     private TextView editBtn;
 
     private LinearLayout pickerOverlay;
     private GridLayout pickerGrid;
 
+    private LinearLayout searchOverlay;
+    private EditText searchInput;
+    private GridLayout searchGrid;
+
+    private int screenWidthPx;
+    private int screenHeightPx;
     private int tileWidthPx;
     private int cardHeightPx;
     private int tileMarginPx;
+    private int glassStyle = 1;
+    private boolean showStats = true;
     private boolean editMode = false;
     private String lastInstalledSig = "";
 
@@ -87,11 +130,20 @@ public class MainActivity extends Activity {
     private final List<String> dockPackages = new ArrayList<>();
 
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final Runnable clockTicker = new Runnable() {
+    private final Runnable statusTicker = new Runnable() {
         @Override
         public void run() {
-            updateStatusPill();
-            handler.postDelayed(this, 5000);
+            updateStatusAndWifi();
+            handler.postDelayed(this, 30000); // Lightweight 30-second refresh
+        }
+    };
+
+    private final BroadcastReceiver screenOnReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) {
+                scheduleStartupTarget(1200);
+            }
         }
     };
 
@@ -99,79 +151,73 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        glassStyle = prefs.getInt(KEY_GLASS_STYLE, 1);
+        showStats = prefs.getBoolean(KEY_SHOW_STATS, true);
 
         DisplayMetrics dm = getResources().getDisplayMetrics();
-        int padH = dp(32);
+        screenWidthPx = dm.widthPixels;
+        screenHeightPx = dm.heightPixels;
+
+        int padH = dp(28);
         int scrollPadH = dp(8);
         int dockPadH = dp(14);
         tileMarginPx = dp(8);
 
-        int availW = Math.max(dp(600), dm.widthPixels - (padH * 2) - (scrollPadH * 2) - (dockPadH * 2));
+        int availW = Math.max(dp(600), screenWidthPx - (padH * 2) - (scrollPadH * 2) - (dockPadH * 2));
         tileWidthPx = (availW / GRID_COLUMNS) - (tileMarginPx * 2);
         cardHeightPx = Math.round(tileWidthPx * 0.58f);
 
         FrameLayout rootFrame = new FrameLayout(this);
         rootFrame.setBackgroundColor(Color.parseColor("#06080F"));
 
-        // 1. Full-bleed Iron Man Wallpaper
-        int bgId = getResources().getIdentifier("bg_ironman", "drawable", getPackageName());
-        if (bgId != 0) {
-            ImageView bg = new ImageView(this);
-            Bitmap bmp = decodeSampledBitmap(bgId, dm.widthPixels, dm.heightPixels);
-            if (bmp != null) {
-                bg.setImageBitmap(bmp);
-            }
-            bg.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            bg.setLayoutParams(new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            rootFrame.addView(bg);
-        }
-
-        // 2. Subtle tvOS Vignette (keeps Iron Man crystal clear in the center)
-        View scrim = new View(this);
-        scrim.setBackground(new GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{
-                        Color.parseColor("#8C050810"),
-                        Color.parseColor("#14050810"),
-                        Color.parseColor("#4D050810"),
-                        Color.parseColor("#CC050810")
-                }
-        ));
-        scrim.setLayoutParams(new FrameLayout.LayoutParams(
+        // 1. Full-bleed Wallpaper (Custom or Iron Man default)
+        bgImageView = new ImageView(this);
+        bgImageView.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        bgImageView.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        rootFrame.addView(scrim);
+        rootFrame.addView(bgImageView);
+
+        // 2. Adjustable Glass Scrim
+        scrimView = new View(this);
+        scrimView.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        rootFrame.addView(scrimView);
 
         // 3. Main Foreground Layout
         mainLayout = new LinearLayout(this);
         mainLayout.setOrientation(LinearLayout.VERTICAL);
-        mainLayout.setPadding(padH, dp(18), padH, dp(12));
+        mainLayout.setPadding(padH, dp(16), padH, dp(10));
         mainLayout.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Slim Floating Apple TV Control Center Strip (never overlaps scrolling apps)
+        // Slim Floating Apple TV Control Center Strip
         LinearLayout topStrip = new LinearLayout(this);
         topStrip.setOrientation(LinearLayout.HORIZONTAL);
         topStrip.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams topParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        topParams.setMargins(dp(8), 0, dp(8), dp(8));
+        topParams.setMargins(dp(6), 0, dp(6), dp(8));
         topStrip.setLayoutParams(topParams);
 
-        // Left: Minimal Floating Clock + Free RAM Pill
+        // Left: Clock (+ optional Free RAM & Storage) Pill
         statusPillView = new TextView(this);
         statusPillView.setTextColor(Color.WHITE);
-        statusPillView.setTextSize(14);
+        statusPillView.setTextSize(12);
         statusPillView.setTypeface(Typeface.DEFAULT_BOLD);
-        statusPillView.setPadding(dp(16), dp(9), dp(16), dp(9));
-        statusPillView.setBackground(makeGlassPanel("#660E1525", "#40FFFFFF", 22));
+        statusPillView.setSingleLine(true);
+        statusPillView.setPadding(dp(13), dp(8), dp(13), dp(8));
         topStrip.addView(statusPillView);
 
         View flexSpacer = new View(this);
         flexSpacer.setLayoutParams(new LinearLayout.LayoutParams(0, dp(1), 1f));
         topStrip.addView(flexSpacer);
 
-        // Right: Floating tvOS Control Pills
+        // Right: Control Pills
+        TextView searchBtn = createControlPill("🔍", "#660E1525", "#B3FFFFFF", "#FFFFFF");
+        searchBtn.setOnClickListener(v -> openSearchOverlay());
+        topStrip.addView(searchBtn);
+        topStrip.addView(makeSpacer(6));
+
         TextView boostBtn = createControlPill("⚡ Boost", "#660EA5E9", "#B338BDF8", "#E0F2FE");
         boostBtn.setOnClickListener(v -> boostMemory());
         boostBtn.setOnLongClickListener(v -> {
@@ -179,25 +225,40 @@ public class MainActivity extends Activity {
             return true;
         });
         topStrip.addView(boostBtn);
-        topStrip.addView(makeSpacer(8));
+        topStrip.addView(makeSpacer(6));
 
-        TextView addBtn = createControlPill("+ Dock", "#660E1525", "#99FFFFFF", "#FFFFFF");
+        TextView sourceBtn = createControlPill("📺 Source", "#660E1525", "#B3FFFFFF", "#FFFFFF");
+        sourceBtn.setOnClickListener(v -> showSourcePicker());
+        topStrip.addView(sourceBtn);
+        topStrip.addView(makeSpacer(6));
+
+        wifiBtn = createControlPill("📶 Wi-Fi", "#660E1525", "#B3FFFFFF", "#FFFFFF");
+        wifiBtn.setOnClickListener(v -> openWifiSettings());
+        topStrip.addView(wifiBtn);
+        topStrip.addView(makeSpacer(6));
+
+        TextView themeBtn = createControlPill("🎨", "#660E1525", "#B3FFFFFF", "#FFFFFF");
+        themeBtn.setOnClickListener(v -> showThemeAndWallpaperDialog());
+        topStrip.addView(themeBtn);
+        topStrip.addView(makeSpacer(6));
+
+        TextView addBtn = createControlPill("+ Dock", "#660E1525", "#B3FFFFFF", "#FFFFFF");
         addBtn.setOnClickListener(v -> openPickerOverlay());
         topStrip.addView(addBtn);
-        topStrip.addView(makeSpacer(8));
+        topStrip.addView(makeSpacer(6));
 
-        editBtn = createControlPill("✎ Edit", "#660E1525", "#99FFFFFF", "#FDE68A");
+        editBtn = createControlPill("✎", "#660E1525", "#B3FFFFFF", "#FDE68A");
         editBtn.setOnClickListener(v -> toggleEditMode());
         topStrip.addView(editBtn);
-        topStrip.addView(makeSpacer(8));
+        topStrip.addView(makeSpacer(6));
 
-        TextView settingsBtn = createControlPill("⚙", "#660E1525", "#99FFFFFF", "#FFFFFF");
+        TextView settingsBtn = createControlPill("⚙", "#660E1525", "#B3FFFFFF", "#FFFFFF");
         settingsBtn.setOnClickListener(v -> openSafeIntent(new Intent(Settings.ACTION_SETTINGS)));
         topStrip.addView(settingsBtn);
 
         mainLayout.addView(topStrip);
 
-        // Edit Mode Indicator Bar
+        // Edit Mode Banner
         editBanner = new LinearLayout(this);
         editBanner.setOrientation(LinearLayout.HORIZONTAL);
         editBanner.setGravity(Gravity.CENTER_VERTICAL);
@@ -205,7 +266,7 @@ public class MainActivity extends Activity {
         editBanner.setBackground(makeGlassPanel("#99451A03", "#B3FBBF24", 14));
         LinearLayout.LayoutParams ebParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        ebParams.setMargins(dp(8), 0, dp(8), dp(8));
+        ebParams.setMargins(dp(6), 0, dp(6), dp(8));
         editBanner.setLayoutParams(ebParams);
         editBanner.setVisibility(View.GONE);
 
@@ -217,7 +278,7 @@ public class MainActivity extends Activity {
         editBanner.addView(editHint);
         mainLayout.addView(editBanner);
 
-        // Strictly Clipped Apple TV Unified ScrollView (Hero + Floating Dock + All Apps)
+        // Strictly Clipped Apple TV Unified ScrollView
         mainScroll = new ScrollView(this);
         mainScroll.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -233,30 +294,28 @@ public class MainActivity extends Activity {
         scrollContent.setClipChildren(false);
         scrollContent.setClipToPadding(false);
 
-        // Iron Man Hero Showcase Space (Top ~36% of screen height)
+        // Hero Wallpaper Showcase Space
         View heroSpacer = new View(this);
-        int heroHeight = Math.round(dm.heightPixels * 0.35f);
+        int heroHeight = Math.round(screenHeightPx * 0.35f);
         heroSpacer.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, heroHeight));
         scrollContent.addView(heroSpacer);
 
-        // Iconic Apple TV Frosted Glass Dock
+        // Floating Apple TV Frosted Glass Dock
         dockContainer = new LinearLayout(this);
         dockContainer.setOrientation(LinearLayout.VERTICAL);
         dockContainer.setPadding(dockPadH, dp(16), dockPadH, dp(12));
         dockContainer.setClipChildren(false);
         dockContainer.setClipToPadding(false);
-        dockContainer.setBackground(makeGlassPanel("#66121A2C", "#59FFFFFF", 26));
 
         dockGrid = new GridLayout(this);
         dockGrid.setColumnCount(GRID_COLUMNS);
         dockGrid.setClipChildren(false);
         dockGrid.setClipToPadding(false);
         dockContainer.addView(dockGrid);
-
         scrollContent.addView(dockContainer);
 
-        // Subtle tvOS Divider Header for All Apps
+        // All Apps Section
         allAppsHeader = new TextView(this);
         allAppsHeader.setText("ALL APPS");
         allAppsHeader.setTextColor(Color.parseColor("#B3FFFFFF"));
@@ -266,7 +325,6 @@ public class MainActivity extends Activity {
         allAppsHeader.setPadding(dockPadH + tileMarginPx, dp(26), 0, dp(10));
         scrollContent.addView(allAppsHeader);
 
-        // Remaining Apps Grid (aligned directly under the Dock columns)
         allAppsGrid = new GridLayout(this);
         allAppsGrid.setColumnCount(GRID_COLUMNS);
         allAppsGrid.setPadding(dockPadH, 0, dockPadH, dp(16));
@@ -278,17 +336,194 @@ public class MainActivity extends Activity {
         mainLayout.addView(mainScroll);
         rootFrame.addView(mainLayout);
 
-        // 4. Add/Remove Dock Apps Picker Overlay
+        // 4. Dock Picker Overlay
         pickerOverlay = buildPickerOverlay(padH, scrollPadH + dockPadH);
         pickerOverlay.setVisibility(View.GONE);
         rootFrame.addView(pickerOverlay);
 
+        // 5. Search Overlay
+        searchOverlay = buildSearchOverlay(padH, scrollPadH + dockPadH);
+        searchOverlay.setVisibility(View.GONE);
+        rootFrame.addView(searchOverlay);
+
         setContentView(rootFrame);
 
+        applyWallpaper();
+        applyGlassStyle();
         refreshInstalledApps();
         loadDockPackages();
         renderAllSections(true);
-        updateStatusPill();
+        updateStatusAndWifi();
+
+        // Listen for TV waking up from standby to trigger default startup input
+        IntentFilter wakeFilter = new IntentFilter(Intent.ACTION_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(screenOnReceiver, wakeFilter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(screenOnReceiver, wakeFilter);
+        }
+        maybeRunStartupTargetOnBoot();
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        try {
+            unregisterReceiver(screenOnReceiver);
+        } catch (Exception ignored) {}
+    }
+
+    // --- Default Power-On Startup Input (Cold Boot & Standby Wake) ---
+    private void maybeRunStartupTargetOnBoot() {
+        String target = prefs.getString(KEY_STARTUP_TARGET, "");
+        if (TextUtils.isEmpty(target)) return;
+
+        boolean isFreshBoot = false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            int currentBoot = Settings.Global.getInt(getContentResolver(), Settings.Global.BOOT_COUNT, -1);
+            int lastBoot = prefs.getInt(KEY_LAST_BOOT, -2);
+            if (currentBoot >= 0 && currentBoot != lastBoot) {
+                prefs.edit().putInt(KEY_LAST_BOOT, currentBoot).apply();
+                isFreshBoot = true;
+            }
+        } else if (!bootHandledFallback) {
+            bootHandledFallback = true;
+            isFreshBoot = true;
+        }
+
+        if (isFreshBoot) {
+            scheduleStartupTarget(1800);
+        }
+    }
+
+    private void scheduleStartupTarget(long delayMs) {
+        String target = prefs.getString(KEY_STARTUP_TARGET, "");
+        if (TextUtils.isEmpty(target)) return;
+        String label = prefs.getString(KEY_STARTUP_LABEL, "Startup Input");
+
+        handler.postDelayed(() -> {
+            Toast.makeText(this, "Opening " + label + "...", Toast.LENGTH_SHORT).show();
+            launchTargetValue(target, true);
+        }, delayMs);
+    }
+
+    private void launchTargetValue(String target, boolean isAutoStartup) {
+        try {
+            if ("LIVE_TV".equals(target)) {
+                Intent i = new Intent(Intent.ACTION_VIEW, TvContract.Channels.CONTENT_URI);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+            } else if (target.startsWith("INPUT:")) {
+                String inputId = target.substring("INPUT:".length());
+                Uri uri = TvContract.buildChannelUriForPassthroughInput(inputId);
+                Intent i = new Intent(Intent.ACTION_VIEW, uri);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+            }
+        } catch (Exception e) {
+            String msg = isAutoStartup
+                    ? "TV blocked auto-switching to HDMI/TV. Enable 'Power on behavior -> Last used input' in TV Settings."
+                    : "TV restricts direct HDMI switching—press the Input/Source button on your remote.";
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private List<TvInputInfo> getPassthroughInputs() {
+        List<TvInputInfo> result = new ArrayList<>();
+        try {
+            TvInputManager tim = (TvInputManager) getSystemService(TV_INPUT_SERVICE);
+            if (tim != null) {
+                for (TvInputInfo info : tim.getTvInputList()) {
+                    if (info.isPassthroughInput() || info.getType() != TvInputInfo.TYPE_TUNER) {
+                        result.add(info);
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return result;
+    }
+
+    private String getInputDisplayName(TvInputInfo info) {
+        CharSequence customLabel = null;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            customLabel = info.loadCustomLabel(this);
+        }
+        CharSequence baseLabel = info.loadLabel(this);
+        if (!TextUtils.isEmpty(customLabel)) return customLabel.toString();
+        if (!TextUtils.isEmpty(baseLabel)) return baseLabel.toString();
+        return info.getId();
+    }
+
+    // --- HDMI / Source Switcher & Startup Target Setup ---
+    private void showSourcePicker() {
+        List<TvInputInfo> inputs = getPassthroughInputs();
+        List<String> labels = new ArrayList<>();
+
+        for (TvInputInfo info : inputs) {
+            labels.add("📺  " + getInputDisplayName(info));
+        }
+
+        String currentStartup = prefs.getString(KEY_STARTUP_LABEL, "Home Screen");
+        labels.add("📡  Open Live TV / Channels");
+        labels.add("⚡  Power-On Default: " + currentStartup);
+        labels.add("⚙  TV Power / Input Settings");
+        labels.add("Cancel");
+
+        String[] items = labels.toArray(new String[0]);
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("TV Source / HDMI Inputs")
+                .setItems(items, (dialog, which) -> {
+                    if (which < inputs.size()) {
+                        launchTargetValue("INPUT:" + inputs.get(which).getId(), false);
+                    } else if (items[which].startsWith("📡")) {
+                        launchTargetValue("LIVE_TV", false);
+                    } else if (items[which].startsWith("⚡")) {
+                        showStartupTargetDialog();
+                    } else if (items[which].startsWith("⚙")) {
+                        openSafeIntent(new Intent(Settings.ACTION_SETTINGS));
+                    }
+                })
+                .show();
+    }
+
+    private void showStartupTargetDialog() {
+        List<TvInputInfo> inputs = getPassthroughInputs();
+        List<String> displayNames = new ArrayList<>();
+        List<String> targetValues = new ArrayList<>();
+        List<String> cleanLabels = new ArrayList<>();
+
+        displayNames.add("🏠  Home Screen (Default)");
+        targetValues.add("");
+        cleanLabels.add("Home Screen");
+
+        displayNames.add("📡  Live TV / Channels");
+        targetValues.add("LIVE_TV");
+        cleanLabels.add("Live TV");
+
+        for (TvInputInfo info : inputs) {
+            String name = getInputDisplayName(info);
+            displayNames.add("📺  " + name);
+            targetValues.add("INPUT:" + info.getId());
+            cleanLabels.add(name);
+        }
+
+        String currentVal = prefs.getString(KEY_STARTUP_TARGET, "");
+        int checkedIdx = Math.max(0, targetValues.indexOf(currentVal));
+
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Default Input When TV Turns On")
+                .setSingleChoiceItems(displayNames.toArray(new String[0]), checkedIdx, (dialog, which) -> {
+                    String val = targetValues.get(which);
+                    String lbl = cleanLabels.get(which);
+                    prefs.edit()
+                            .putString(KEY_STARTUP_TARGET, val)
+                            .putString(KEY_STARTUP_LABEL, lbl)
+                            .apply();
+                    Toast.makeText(this, "Power-on default set to: " + lbl, Toast.LENGTH_LONG).show();
+                    dialog.dismiss();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private LinearLayout buildPickerOverlay(int padH, int gridPadH) {
@@ -306,7 +541,7 @@ public class MainActivity extends Activity {
         header.setBackground(makeGlassPanel("#80121A2C", "#4DFFFFFF", 18));
         LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hp.setMargins(dp(8), 0, dp(8), dp(14));
+        hp.setMargins(dp(6), 0, dp(6), dp(14));
         header.setLayoutParams(hp);
 
         LinearLayout titleCol = new LinearLayout(this);
@@ -330,7 +565,7 @@ public class MainActivity extends Activity {
         header.addView(titleCol);
 
         TextView doneBtn = createControlPill("✓ Done", "#660EA5E9", "#B338BDF8", "#FFFFFF");
-        doneBtn.setOnClickListener(v -> closePickerOverlay());
+        doneBtn.setOnClickListener(v -> closeOverlays());
         header.addView(doneBtn);
 
         overlay.addView(header);
@@ -362,6 +597,80 @@ public class MainActivity extends Activity {
         return overlay;
     }
 
+    private LinearLayout buildSearchOverlay(int padH, int gridPadH) {
+        LinearLayout overlay = new LinearLayout(this);
+        overlay.setOrientation(LinearLayout.VERTICAL);
+        overlay.setBackgroundColor(Color.parseColor("#F0070B14"));
+        overlay.setPadding(padH, dp(22), padH, dp(18));
+        overlay.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(14), dp(10), dp(14), dp(10));
+        header.setBackground(makeGlassPanel("#80121A2C", "#4DFFFFFF", 18));
+        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hp.setMargins(dp(6), 0, dp(6), dp(14));
+        header.setLayoutParams(hp);
+
+        searchInput = new EditText(this);
+        searchInput.setHint("Type to search apps...");
+        searchInput.setHintTextColor(Color.parseColor("#94A3B8"));
+        searchInput.setTextColor(Color.WHITE);
+        searchInput.setTextSize(16);
+        searchInput.setSingleLine(true);
+        searchInput.setBackground(makeGlassPanel("#59090D16", "#40FFFFFF", 12));
+        searchInput.setPadding(dp(14), dp(10), dp(14), dp(10));
+        searchInput.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        searchInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                renderSearchResults(s.toString());
+            }
+            @Override public void afterTextChanged(Editable s) {}
+        });
+        header.addView(searchInput);
+        header.addView(makeSpacer(10));
+
+        TextView voiceBtn = createControlPill("🎤 TV Search", "#660EA5E9", "#B338BDF8", "#FFFFFF");
+        voiceBtn.setOnClickListener(v -> triggerSystemSearch());
+        header.addView(voiceBtn);
+        header.addView(makeSpacer(8));
+
+        TextView closeBtn = createControlPill("✕ Close", "#661E293B", "#B3FFFFFF", "#FFFFFF");
+        closeBtn.setOnClickListener(v -> closeOverlays());
+        header.addView(closeBtn);
+
+        overlay.addView(header);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setClipChildren(true);
+        scroll.setClipToPadding(true);
+
+        LinearLayout host = new LinearLayout(this);
+        host.setOrientation(LinearLayout.VERTICAL);
+        host.setPadding(gridPadH, dp(10), gridPadH, dp(24));
+        host.setClipChildren(false);
+        host.setClipToPadding(false);
+
+        searchGrid = new GridLayout(this);
+        searchGrid.setColumnCount(GRID_COLUMNS);
+        searchGrid.setClipChildren(false);
+        searchGrid.setClipToPadding(false);
+
+        host.addView(searchGrid);
+        scroll.addView(host);
+        overlay.addView(scroll);
+
+        return overlay;
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
@@ -369,20 +678,21 @@ public class MainActivity extends Activity {
             pruneMissingDockApps();
             renderAllSections(false);
         }
-        handler.post(clockTicker);
+        updateStatusAndWifi();
+        handler.post(statusTicker);
     }
 
     @Override
     protected void onPause() {
         super.onPause();
-        handler.removeCallbacks(clockTicker);
+        handler.removeCallbacks(statusTicker);
     }
 
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        if (pickerOverlay.getVisibility() == View.VISIBLE) {
-            closePickerOverlay();
+        if (pickerOverlay.getVisibility() == View.VISIBLE || searchOverlay.getVisibility() == View.VISIBLE) {
+            closeOverlays();
             return;
         }
         if (editMode) {
@@ -395,13 +705,340 @@ public class MainActivity extends Activity {
         }
     }
 
+    // --- Wi-Fi Status & Quick Settings ---
+    private boolean isNetworkConnected() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            Network net = cm.getActiveNetwork();
+            if (net == null) return false;
+            NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+            return caps != null && (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void openWifiSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS));
+            return;
+        } catch (Exception ignored) {}
+        try {
+            startActivity(new Intent(Settings.ACTION_WIRELESS_SETTINGS));
+            return;
+        } catch (Exception ignored) {}
+        openSafeIntent(new Intent(Settings.ACTION_SETTINGS));
+    }
+
+    // --- Theme, Glass Style, Stats Toggle & Local/USB Wallpaper Switcher ---
+    private void showThemeAndWallpaperDialog() {
+        String[] styleNames = {"Clear (Vivid Wallpaper)", "Medium Frost (Apple TV)", "Dark Glass (High Contrast)"};
+        String currentStyle = styleNames[Math.max(0, Math.min(2, glassStyle))];
+
+        String[] items = {
+                "✨  Glass Style: " + currentStyle,
+                "📊  RAM & Storage Display: " + (showStats ? "ON" : "OFF (Clock Only)"),
+                "📁  Scan Downloads & USB for Wallpaper",
+                "🖼  Pick Wallpaper (System File Picker)",
+                "🔄  Reset to Iron Man Wallpaper",
+                "Cancel"
+        };
+
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Wallpaper & Liquid Glass")
+                .setItems(items, (dialog, which) -> {
+                    if (which == 0) {
+                        showGlassStylePicker();
+                    } else if (which == 1) {
+                        showStats = !showStats;
+                        prefs.edit().putBoolean(KEY_SHOW_STATS, showStats).apply();
+                        updateStatusAndWifi();
+                    } else if (which == 2) {
+                        scanWallpapersWithPermission();
+                    } else if (which == 3) {
+                        launchSystemWallpaperPicker();
+                    } else if (which == 4) {
+                        File saved = new File(getFilesDir(), CUSTOM_WALLPAPER_FILE);
+                        if (saved.exists()) saved.delete();
+                        applyWallpaper();
+                        Toast.makeText(this, "Restored Iron Man wallpaper", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .show();
+    }
+
+    private void showGlassStylePicker() {
+        String[] options = {
+                "Clear Glass  (Brightest Iron Man background)",
+                "Medium Frost  (Balanced Apple TV glass)",
+                "Dark Glass  (Maximum text readability)"
+        };
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Choose Glass Style")
+                .setSingleChoiceItems(options, glassStyle, (dialog, which) -> {
+                    glassStyle = which;
+                    prefs.edit().putInt(KEY_GLASS_STYLE, glassStyle).apply();
+                    applyGlassStyle();
+                    dialog.dismiss();
+                })
+                .show();
+    }
+
+    private void applyGlassStyle() {
+        int[] scrimColors;
+        String dockFill;
+        String dockBorder;
+        String pillFill;
+
+        if (glassStyle == 0) {
+            scrimColors = new int[]{
+                    Color.parseColor("#66050810"),
+                    Color.parseColor("#00050810"),
+                    Color.parseColor("#26050810"),
+                    Color.parseColor("#99050810")
+            };
+            dockFill = "#40121A2C";
+            dockBorder = "#66FFFFFF";
+            pillFill = "#4D0E1525";
+        } else if (glassStyle == 2) {
+            scrimColors = new int[]{
+                    Color.parseColor("#BF050810"),
+                    Color.parseColor("#4D050810"),
+                    Color.parseColor("#80050810"),
+                    Color.parseColor("#E6050810")
+            };
+            dockFill = "#990B111E";
+            dockBorder = "#4DFFFFFF";
+            pillFill = "#8C0B111E";
+        } else {
+            scrimColors = new int[]{
+                    Color.parseColor("#8C050810"),
+                    Color.parseColor("#14050810"),
+                    Color.parseColor("#4D050810"),
+                    Color.parseColor("#CC050810")
+            };
+            dockFill = "#66121A2C";
+            dockBorder = "#59FFFFFF";
+            pillFill = "#660E1525";
+        }
+
+        scrimView.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, scrimColors));
+        dockContainer.setBackground(makeGlassPanel(dockFill, dockBorder, 26));
+        statusPillView.setBackground(makeGlassPanel(pillFill, "#40FFFFFF", 22));
+    }
+
+    private void applyWallpaper() {
+        File custom = new File(getFilesDir(), CUSTOM_WALLPAPER_FILE);
+        if (custom.exists() && custom.length() > 0) {
+            Bitmap bmp = decodeSampledFile(custom.getAbsolutePath(), screenWidthPx, screenHeightPx);
+            if (bmp != null) {
+                bgImageView.setImageBitmap(bmp);
+                return;
+            }
+        }
+        int bgId = getResources().getIdentifier("bg_ironman", "drawable", getPackageName());
+        if (bgId != 0) {
+            Bitmap bmp = decodeSampledResource(bgId, screenWidthPx, screenHeightPx);
+            if (bmp != null) {
+                bgImageView.setImageBitmap(bmp);
+            }
+        }
+    }
+
+    private void launchSystemWallpaperPicker() {
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("image/*");
+            startActivityForResult(intent, REQ_PICK_WALLPAPER);
+        } catch (Exception e) {
+            Toast.makeText(this, "No system file picker on this TV—use 'Scan Downloads & USB' instead.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void scanWallpapersWithPermission() {
+        String perm = (Build.VERSION.SDK_INT >= 33)
+                ? "android.permission.READ_MEDIA_IMAGES"
+                : Manifest.permission.READ_EXTERNAL_STORAGE;
+
+        if (checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{perm}, REQ_STORAGE_PERM);
+        } else {
+            showScannedWallpapersDialog();
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_STORAGE_PERM) {
+            showScannedWallpapersDialog();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_WALLPAPER && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            if (saveWallpaperFromUri(data.getData())) {
+                applyWallpaper();
+                Toast.makeText(this, "Wallpaper updated!", Toast.LENGTH_SHORT).show();
+            } else {
+                Toast.makeText(this, "Could not load selected image.", Toast.LENGTH_SHORT).show();
+            }
+        }
+    }
+
+    private void showScannedWallpapersDialog() {
+        List<File> found = new ArrayList<>();
+        List<File> dirs = new ArrayList<>();
+
+        File appExt = getExternalFilesDir(null);
+        if (appExt != null) dirs.add(appExt);
+        dirs.add(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS));
+        dirs.add(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES));
+        dirs.add(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM));
+
+        File storageRoot = new File("/storage");
+        File[] mounts = storageRoot.listFiles();
+        if (mounts != null) {
+            for (File m : mounts) {
+                String name = m.getName();
+                if (m.isDirectory() && !name.equals("emulated") && !name.equals("self")) {
+                    dirs.add(m);
+                    dirs.add(new File(m, "Download"));
+                    dirs.add(new File(m, "Pictures"));
+                    dirs.add(new File(m, "Wallpapers"));
+                }
+            }
+        }
+
+        for (File dir : dirs) {
+            collectImages(dir, found, 40);
+        }
+
+        if (found.isEmpty()) {
+            String appPath = (appExt != null) ? appExt.getAbsolutePath() : "/sdcard/Download";
+            Toast.makeText(this,
+                    "No images found. Put a JPG/PNG in TV Downloads, USB root, or push to: " + appPath,
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        String[] names = new String[found.size()];
+        for (int i = 0; i < found.size(); i++) {
+            File f = found.get(i);
+            String parentName = (f.getParentFile() != null) ? f.getParentFile().getName() : "";
+            names[i] = f.getName() + "  (" + parentName + ")";
+        }
+
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Select Wallpaper (" + found.size() + " found)")
+                .setItems(names, (dialog, which) -> {
+                    if (saveWallpaperFromFile(found.get(which))) {
+                        applyWallpaper();
+                        Toast.makeText(this, "Wallpaper applied!", Toast.LENGTH_SHORT).show();
+                    } else {
+                        Toast.makeText(this, "Failed to apply image.", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void collectImages(File dir, List<File> out, int limit) {
+        if (dir == null || !dir.exists() || !dir.isDirectory() || out.size() >= limit) return;
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (out.size() >= limit) break;
+            if (f.isFile()) {
+                String low = f.getName().toLowerCase(Locale.US);
+                if (low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".png") || low.endsWith(".webp")) {
+                    out.add(f);
+                }
+            }
+        }
+    }
+
+    private boolean saveWallpaperFromFile(File src) {
+        try (InputStream in = new FileInputStream(src);
+             OutputStream out = new FileOutputStream(new File(getFilesDir(), CUSTOM_WALLPAPER_FILE))) {
+            byte[] buf = new byte[8192];
+            int len;
+            while ((len = in.read(buf)) > 0) {
+                out.write(buf, 0, len);
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private boolean saveWallpaperFromUri(Uri uri) {
+        try (InputStream in = getContentResolver().openInputStream(uri);
+             OutputStream out = new FileOutputStream(new File(getFilesDir(), CUSTOM_WALLPAPER_FILE))) {
+            if (in == null) return false;
+            byte[] buf = new byte[8192];
+            int len;
+            while ((len = in.read(buf)) > 0) {
+                out.write(buf, 0, len);
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // --- Search Overlay ---
+    private void openSearchOverlay() {
+        if (editMode) toggleEditMode();
+        refreshInstalledApps();
+        searchInput.setText("");
+        renderSearchResults("");
+        mainLayout.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        pickerOverlay.setVisibility(View.GONE);
+        searchOverlay.setVisibility(View.VISIBLE);
+        searchInput.requestFocus();
+    }
+
+    private void renderSearchResults(String query) {
+        searchGrid.removeAllViews();
+        String q = query.trim().toLowerCase(Locale.US);
+        for (AppEntry app : allAppsList) {
+            if (q.isEmpty() || app.label.toLowerCase(Locale.US).contains(q)) {
+                LinearLayout tile = createTvTile(app, false, false, null);
+                tile.setOnClickListener(v -> {
+                    closeOverlays();
+                    launchApp(app);
+                });
+                searchGrid.addView(tile);
+            }
+        }
+    }
+
+    private void triggerSystemSearch() {
+        try {
+            startActivity(new Intent(Intent.ACTION_ASSIST));
+            return;
+        } catch (Exception ignored) {}
+        try {
+            startActivity(new Intent("android.search.action.GLOBAL_SEARCH"));
+            return;
+        } catch (Exception ignored) {}
+        Toast.makeText(this, "Voice search assistant is not installed—type above to search apps.", Toast.LENGTH_SHORT).show();
+    }
+
+    // --- Edit Mode & Overlays ---
     private void toggleEditMode() {
         editMode = !editMode;
         editBanner.setVisibility(editMode ? View.VISIBLE : View.GONE);
-        editBtn.setText(editMode ? "✓ Done" : "✎ Edit");
+        editBtn.setText(editMode ? "✓" : "✎");
         editBtn.setBackground(makeGlassSelector(
                 editMode ? "#99D97706" : "#660E1525",
-                editMode ? "#CCF59E0B" : "#99FFFFFF",
+                editMode ? "#CCF59E0B" : "#B3FFFFFF",
                 editMode ? "#FBBF24" : "#40FFFFFF",
                 "#FDE68A", 20));
         renderAllSections(false);
@@ -411,14 +1048,16 @@ public class MainActivity extends Activity {
         refreshInstalledApps();
         renderPickerGrid();
         mainLayout.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        searchOverlay.setVisibility(View.GONE);
         pickerOverlay.setVisibility(View.VISIBLE);
         if (pickerGrid.getChildCount() > 0) {
             pickerGrid.getChildAt(0).requestFocus();
         }
     }
 
-    private void closePickerOverlay() {
+    private void closeOverlays() {
         pickerOverlay.setVisibility(View.GONE);
+        searchOverlay.setVisibility(View.GONE);
         mainLayout.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
         renderAllSections(true);
     }
@@ -427,7 +1066,6 @@ public class MainActivity extends Activity {
         dockGrid.removeAllViews();
         allAppsGrid.removeAllViews();
 
-        // Render Dock Apps
         if (dockPackages.isEmpty()) {
             TextView emptyDock = createControlPill("+ Add Favorite Apps to Dock", "#660EA5E9", "#B338BDF8", "#FFFFFF");
             emptyDock.setOnClickListener(v -> openPickerOverlay());
@@ -443,7 +1081,6 @@ public class MainActivity extends Activity {
             }
         }
 
-        // Render Remaining Apps below the Dock (no duplicates, just like real Apple TV)
         int remainingCount = 0;
         for (AppEntry app : allAppsList) {
             if (!dockPackages.contains(app.pkg)) {
@@ -493,10 +1130,8 @@ public class MainActivity extends Activity {
         wp.setMargins(tileMarginPx, dp(6), tileMarginPx, dp(8));
         wrapper.setLayoutParams(wp);
 
-        // Rounded Widescreen Apple TV Card
         FrameLayout card = new FrameLayout(this);
-        LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(tileWidthPx, cardHeightPx);
-        card.setLayoutParams(cp);
+        card.setLayoutParams(new LinearLayout.LayoutParams(tileWidthPx, cardHeightPx));
         card.setElevation(dp(4));
         card.setOutlineProvider(new ViewOutlineProvider() {
             @Override
@@ -514,7 +1149,6 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             card.addView(bannerImg);
         } else {
-            // Frosted Glass Fallback for Apps without TV Banner
             GradientDrawable glassCard = new GradientDrawable(
                     GradientDrawable.Orientation.TL_BR,
                     new int[]{Color.parseColor("#B31E293B"), Color.parseColor("#CC0F172A")}
@@ -529,7 +1163,6 @@ public class MainActivity extends Activity {
             card.addView(iconImg);
         }
 
-        // Optional status badge pill (for Edit Mode or Picker)
         if (badgeText != null) {
             TextView badge = new TextView(this);
             badge.setText(badgeText);
@@ -549,7 +1182,6 @@ public class MainActivity extends Activity {
             card.addView(badge);
         }
 
-        // Specular tvOS Glass Border / Focus Rim Overlay
         View focusRim = new View(this);
         focusRim.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -568,7 +1200,6 @@ public class MainActivity extends Activity {
         card.addView(focusRim);
         wrapper.addView(card);
 
-        // Clean Apple TV Label Floating Underneath the Card
         TextView label = new TextView(this);
         label.setText(app.label);
         label.setTextColor(Color.parseColor("#B3FFFFFF"));
@@ -780,9 +1411,24 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void updateStatusPill() {
-        SimpleDateFormat sdf = new SimpleDateFormat("hh:mm a  •  EEE, d MMM", Locale.getDefault());
-        statusPillView.setText(sdf.format(new Date()) + "  •  RAM: " + getFreeRamMb() + " MB");
+    private void updateStatusAndWifi() {
+        SimpleDateFormat sdf = new SimpleDateFormat("hh:mm a", Locale.getDefault());
+        if (showStats) {
+            statusPillView.setText(sdf.format(new Date())
+                    + "  •  RAM " + getFreeRamMb() + " MB"
+                    + "  •  " + getFreeStorageGb() + " Free");
+        } else {
+            SimpleDateFormat fullFmt = new SimpleDateFormat("hh:mm a  •  EEE, d MMM", Locale.getDefault());
+            statusPillView.setText(fullFmt.format(new Date()));
+        }
+
+        boolean online = isNetworkConnected();
+        wifiBtn.setText(online ? "📶 Wi-Fi" : "📶 Off");
+        wifiBtn.setBackground(makeGlassSelector(
+                online ? "#660E1525" : "#667F1D1D",
+                "#B3FFFFFF",
+                online ? "#4D34D399" : "#80F87171",
+                "#FFFFFF", 20));
     }
 
     private long getFreeRamMb() {
@@ -790,6 +1436,16 @@ public class MainActivity extends Activity {
         ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
         am.getMemoryInfo(mi);
         return mi.availMem / (1024L * 1024L);
+    }
+
+    private String getFreeStorageGb() {
+        try {
+            StatFs stat = new StatFs(Environment.getDataDirectory().getPath());
+            double gb = stat.getAvailableBytes() / (1024.0 * 1024.0 * 1024.0);
+            return String.format(Locale.US, "%.1f GB", gb);
+        } catch (Exception e) {
+            return "--";
+        }
     }
 
     private void boostMemory() {
@@ -813,7 +1469,7 @@ public class MainActivity extends Activity {
         handler.postDelayed(() -> {
             long after = getFreeRamMb();
             long gained = Math.max(0, after - before);
-            updateStatusPill();
+            updateStatusAndWifi();
             Toast.makeText(this,
                     "Boosted! Checked " + finalCount + " apps • Free RAM: " + after + " MB (+" + gained + " MB)",
                     Toast.LENGTH_LONG).show();
@@ -838,14 +1494,15 @@ public class MainActivity extends Activity {
         TextView btn = new TextView(this);
         btn.setText(label);
         btn.setTextColor(Color.WHITE);
-        btn.setTextSize(13);
+        btn.setTextSize(12);
         btn.setTypeface(Typeface.DEFAULT_BOLD);
-        btn.setPadding(dp(15), dp(9), dp(15), dp(9));
+        btn.setSingleLine(true);
+        btn.setPadding(dp(11), dp(8), dp(11), dp(8));
         btn.setFocusable(true);
         btn.setFocusableInTouchMode(true);
         btn.setBackground(makeGlassSelector(normalHex, focusHex, "#40FFFFFF", focusBorderHex, 20));
         btn.setOnFocusChangeListener((v, hasFocus) -> {
-            if (hasFocus && focusHex.equals("#99FFFFFF")) {
+            if (hasFocus && focusHex.equals("#B3FFFFFF")) {
                 btn.setTextColor(Color.parseColor("#090D16"));
             } else {
                 btn.setTextColor(Color.WHITE);
@@ -861,10 +1518,27 @@ public class MainActivity extends Activity {
         return spacer;
     }
 
-    private Bitmap decodeSampledBitmap(int resId, int reqWidth, int reqHeight) {
+    private Bitmap decodeSampledResource(int resId, int reqWidth, int reqHeight) {
         BitmapFactory.Options opts = new BitmapFactory.Options();
         opts.inJustDecodeBounds = true;
         BitmapFactory.decodeResource(getResources(), resId, opts);
+        opts.inSampleSize = calcInSampleSize(opts, reqWidth, reqHeight);
+        opts.inJustDecodeBounds = false;
+        opts.inPreferredConfig = Bitmap.Config.RGB_565;
+        return BitmapFactory.decodeResource(getResources(), resId, opts);
+    }
+
+    private Bitmap decodeSampledFile(String path, int reqWidth, int reqHeight) {
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(path, opts);
+        opts.inSampleSize = calcInSampleSize(opts, reqWidth, reqHeight);
+        opts.inJustDecodeBounds = false;
+        opts.inPreferredConfig = Bitmap.Config.RGB_565;
+        return BitmapFactory.decodeFile(path, opts);
+    }
+
+    private int calcInSampleSize(BitmapFactory.Options opts, int reqWidth, int reqHeight) {
         int inSampleSize = 1;
         if (opts.outHeight > reqHeight || opts.outWidth > reqWidth) {
             int halfHeight = opts.outHeight / 2;
@@ -873,10 +1547,7 @@ public class MainActivity extends Activity {
                 inSampleSize *= 2;
             }
         }
-        opts.inJustDecodeBounds = false;
-        opts.inSampleSize = inSampleSize;
-        opts.inPreferredConfig = Bitmap.Config.RGB_565;
-        return BitmapFactory.decodeResource(getResources(), resId, opts);
+        return inSampleSize;
     }
 
     private GradientDrawable makeGlassPanel(String fillHex, String borderHex, int radiusDp) {
