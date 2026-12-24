@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -14,10 +17,20 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+      - name: Ensure Fixed Signing Key
+        run: |
+          if [ ! -f app/tvlauncher.keystore ]; then
+            keytool -genkeypair -v -keystore app/tvlauncher.keystore -storepass tvlauncher123 -keypass tvlauncher123 -alias tvkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=MinimalTVHome,O=Home,C=IN"
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add app/tvlauncher.keystore
+            git commit -m "Save fixed signing key [skip ci]"
+            git push
+          fi
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.7
-      - name: Build Debug APK
+      - name: Build Signed APK
         run: gradle assembleDebug
       - name: Upload APK
         uses: actions/upload-artifact@v4
